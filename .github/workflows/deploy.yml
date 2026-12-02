@@ -1,0 +1,117 @@
+# Reusable deploy workflow — called by CD for staging and production.
+# Each run spins up an ephemeral Kubernetes (kind) cluster to stand in for the real
+# environment: it first runs the current stable version, then canaries the new one.
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment: { required: true, type: string }
+      image:       { required: true, type: string }
+      tag:         { required: true, type: string }
+      verify:      { required: true, type: string }   # e2e | smoke
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  ARGO_ROLLOUTS_VERSION: v1.7.2
+
+jobs:
+  deploy:
+    name: Canary deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}       # protection rules (approvals) apply here
+    timeout-minutes: 25
+    env:
+      NEW: ${{ inputs.image }}:${{ inputs.tag }}
+      STABLE_TAG: ${{ inputs.image }}:${{ inputs.environment }}-stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create ${{ inputs.environment }} cluster (kind)
+        uses: helm/kind-action@v1
+        with: { cluster_name: "${{ inputs.environment }}" }
+
+      - name: Install Argo Rollouts
+        run: |
+          kubectl create namespace argo-rollouts
+          kubectl apply -n argo-rollouts -f https://github.com/argoproj/argo-rollouts/releases/download/${ARGO_ROLLOUTS_VERSION}/install.yaml
+          curl -sSL -o /usr/local/bin/kubectl-argo-rollouts \
+            https://github.com/argoproj/argo-rollouts/releases/download/${ARGO_ROLLOUTS_VERSION}/kubectl-argo-rollouts-linux-amd64
+          chmod +x /usr/local/bin/kubectl-argo-rollouts
+          kubectl -n argo-rollouts rollout status deploy/argo-rollouts --timeout=180s
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull images (same artifact built once in CI)
+        id: images
+        run: |
+          docker pull "$NEW" && kind load docker-image "$NEW" --name ${{ inputs.environment }}
+          if docker pull "$STABLE_TAG" 2>/dev/null; then
+            kind load docker-image "$STABLE_TAG" --name ${{ inputs.environment }}
+            echo "baseline=$STABLE_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "No stable release yet in ${{ inputs.environment }} - first deploy goes straight to 100%."
+            echo "baseline=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Start from current stable version
+        run: |
+          sed "s#IMAGE_PLACEHOLDER#${{ steps.images.outputs.baseline || env.NEW }}#" k8s/rollout.yaml | kubectl apply -f -
+          kubectl argo rollouts status shipment-api --timeout 180s
+          echo "Stable version serving: ${{ steps.images.outputs.baseline || env.NEW }}"
+
+      - name: Canary rollout of ${{ inputs.tag }}
+        id: canary
+        if: steps.images.outputs.baseline != ''
+        run: |
+          kubectl argo rollouts set image shipment-api app="$NEW"
+          set +e
+          kubectl argo rollouts status shipment-api --timeout 300s
+          rc=$?
+          set -e
+          echo "---- canary analysis output ----"
+          for j in $(kubectl get jobs -o name); do kubectl logs "$j" || true; done
+          echo "---- rollout state ----"
+          kubectl argo rollouts get rollout shipment-api --no-color || true
+          if [ $rc -ne 0 ]; then
+            echo "::error::Canary analysis FAILED - Argo aborted the rollout and kept 100% traffic on the stable version."
+            {
+              echo "## :rotating_light: ${{ inputs.environment }}: canary aborted, auto-rolled back"
+              echo "- Candidate: \`${{ inputs.tag }}\`"
+              echo "- Stable version still serving: \`${{ steps.images.outputs.baseline }}\`"
+              echo "- Analysis: $(for j in $(kubectl get jobs -o name); do kubectl logs "$j" 2>/dev/null | grep 'canary result'; done)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Verify (${{ inputs.verify }}) against ${{ inputs.environment }}
+        run: |
+          kubectl port-forward svc/shipment-api-stable 8080:80 >/dev/null 2>&1 &
+          sleep 3
+          served=$(curl -s localhost:8080/api/version)
+          echo "Now serving: $served"
+          echo "$served" | grep -q "${{ inputs.tag }}" || { echo "::error::wrong version serving"; exit 1; }
+          if [ "${{ inputs.verify }}" = "e2e" ]; then
+            BASE_URL=http://localhost:8080 node --test "e2e/**/*.test.js"
+          else
+            curl -sf localhost:8080/health/ready && curl -sf localhost:8080/api/shipments >/dev/null && echo "smoke OK"
+          fi
+
+      - name: Mark ${{ inputs.tag }} as stable in ${{ inputs.environment }}
+        run: docker buildx imagetools create -t "$STABLE_TAG" "$NEW"
+
+      - name: Summary
+        run: |
+          {
+            echo "## :white_check_mark: ${{ inputs.environment }}: \`${{ inputs.tag }}\` is live"
+            echo "- Previous stable: \`${{ steps.images.outputs.baseline || 'none (first deploy)' }}\`"
+            echo "- Canary: 20% → analysis → 60% → 100%"
+            echo "- Verification: ${{ inputs.verify }} passed"
+          } >> "$GITHUB_STEP_SUMMARY"
