@@ -1,0 +1,14 @@
+{
+  "name": "shipment-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Demo service for an end-to-end SDLC pipeline (PR -> CI -> approval -> staging -> E2E -> prod canary)",
+  "main": "src/server.js",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/server.js",
+    "lint": "npx --yes eslint@9 .",
+    "test": "node --test --experimental-test-coverage --test-coverage-lines=80 \"test/**/*.test.js\"",
+    "test:e2e": "node --test \"e2e/**/*.test.js\""
+  }
+}
